@@ -1,13 +1,14 @@
+# --------------------------------------------------------------------------------------------------
 # 작성자: 장정훈
 # 작성 목적: Open-Meteo, countries.dev, ip-api 데이터를 비동기 수집하고 검증하여 CSV/Parquet으로 저장하며 I/O 성능을 비교하기 위함
 # 작성일: 2026-07-15
 # 코드 설명: Open-Meteo, countries.dev, ip-api 3개 공공 API를 동시에 호출하고 Pydantic으로 응답을 검증한 뒤
 #           pandas DataFrame으로 변환하여 Parquet/CSV로 저장하고 읽기/쓰기 시간을 측정한다.
+# --------------------------------------------------------------------------------------------------
+
 from __future__ import annotations
 
 import asyncio
-import json
-import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -29,22 +30,6 @@ OPEN_METEO_URL = (
 )
 RESTCOUNTRIES_URL = "https://countries.dev/alpha/KR"
 IP_API_URL = "http://ip-api.com/json/8.8.8.8"
-
-
-class PipelineError(Exception):
-    """데이터 수집 파이프라인에서 복구할 수 없는 오류."""
-
-
-class APIRequestError(PipelineError):
-    """API 요청 또는 JSON 응답 처리 오류."""
-
-
-class PayloadValidationError(PipelineError):
-    """API 응답 데이터 검증 오류."""
-
-
-class StorageError(PipelineError):
-    """결과 파일 읽기/쓰기 오류."""
 
 
 class OpenMeteoHourlyData(BaseModel):
@@ -152,24 +137,9 @@ class IPAPIResponse(BaseModel):
 # 지정된 URL을 비동기 HTTP로 호출하여 JSON 응답을 반환한다.
 async def fetch_json(url: str, client: httpx.AsyncClient) -> dict[str, Any]:
     """단일 URL을 호출하여 JSON 응답을 반환한다."""
-    try:
-        response = await client.get(url, follow_redirects=True)
-        response.raise_for_status()
-        payload = response.json()
-    except httpx.TimeoutException as exc:
-        raise APIRequestError(f"API 요청 시간이 초과되었습니다: {url}") from exc
-    except httpx.HTTPStatusError as exc:
-        raise APIRequestError(
-            f"API가 HTTP {exc.response.status_code} 오류를 반환했습니다: {url}"
-        ) from exc
-    except httpx.RequestError as exc:
-        raise APIRequestError(f"API에 연결할 수 없습니다: {url} ({exc})") from exc
-    except (json.JSONDecodeError, ValueError) as exc:
-        raise APIRequestError(f"API 응답이 올바른 JSON이 아닙니다: {url}") from exc
-
-    if not isinstance(payload, dict):
-        raise APIRequestError(f"API JSON 최상위 값이 객체가 아닙니다: {url}")
-    return payload
+    response = await client.get(url, follow_redirects=True)
+    response.raise_for_status()
+    return response.json()
 
 
 # Open-Meteo, RestCountries, IP-API 데이터를 동시에 요청하고 각각을 Pydantic 모델로 검증한다.
@@ -183,20 +153,29 @@ async def fetch_all() -> tuple[OpenMeteoResponse, RestCountryModel, IPAPIRespons
         ]
         open_meteo_raw, restcountries_raw, ip_api_raw = await asyncio.gather(*tasks)
 
-    validated: list[BaseModel] = []
-    for api_name, model, payload in (
-        ("Open-Meteo", OpenMeteoResponse, open_meteo_raw),
-        ("RestCountries", RestCountryModel, restcountries_raw),
-        ("IP-API", IPAPIResponse, ip_api_raw),
-    ):
-        try:
-            validated.append(model.model_validate(payload))
-        except ValidationError as exc:
-            raise PayloadValidationError(
-                f"{api_name} 응답 검증에 실패했습니다: {exc}"
-            ) from exc
+    try:
+        open_meteo = OpenMeteoResponse.model_validate(open_meteo_raw)
+    except ValidationError as exc:
+        raise ValidationError(
+            f"OpenMeteo payload validation failed: {exc}", model=OpenMeteoResponse
+        ) from exc
 
-    open_meteo, rest_country, ip_api = validated
+    if not isinstance(restcountries_raw, dict):
+        raise ValueError("Unexpected RestCountries API response shape")
+
+    try:
+        rest_country = RestCountryModel.model_validate(restcountries_raw)
+    except ValidationError as exc:
+        raise ValidationError(
+            f"RestCountries payload validation failed: {exc}", model=RestCountryModel
+        ) from exc
+
+    try:
+        ip_api = IPAPIResponse.model_validate(ip_api_raw)
+    except ValidationError as exc:
+        raise ValidationError(
+            f"IP-API payload validation failed: {exc}", model=IPAPIResponse
+        ) from exc
 
     return open_meteo, rest_country, ip_api
 
@@ -260,18 +239,14 @@ def build_dataframes(
 # DataFrame을 Parquet 또는 CSV 형식으로 디스크에 저장한다.
 def save_dataframe(df: pd.DataFrame, name: str, format: str = "parquet") -> Path:
     """DataFrame을 Parquet 또는 CSV 파일로 저장한다."""
-    if format not in {"parquet", "csv"}:
+    if format == "parquet":
+        path = OUTPUT_DIR / f"{name}.parquet"
+        df.to_parquet(path, index=False)
+    elif format == "csv":
+        path = OUTPUT_DIR / f"{name}.csv"
+        df.to_csv(path, index=False)
+    else:
         raise ValueError("지원하지 않는 형식입니다. 'parquet' 또는 'csv'를 사용하세요.")
-
-    path = OUTPUT_DIR / f"{name}.{format}"
-    try:
-        OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-        if format == "parquet":
-            df.to_parquet(path, index=False)
-        else:
-            df.to_csv(path, index=False)
-    except (OSError, ImportError, ValueError) as exc:
-        raise StorageError(f"파일을 저장하지 못했습니다: {path} ({exc})") from exc
 
     return path
 
@@ -282,25 +257,21 @@ def measure_io_performance(df: pd.DataFrame, name: str) -> dict[str, float]:
     parquet_path = OUTPUT_DIR / f"{name}.parquet"
     csv_path = OUTPUT_DIR / f"{name}.csv"
 
-    try:
-        OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-        start = time.perf_counter()
-        df.to_parquet(parquet_path, index=False)
-        parquet_write = time.perf_counter() - start
+    start = time.perf_counter()
+    df.to_parquet(parquet_path, index=False)
+    parquet_write = time.perf_counter() - start
 
-        start = time.perf_counter()
-        df.to_csv(csv_path, index=False)
-        csv_write = time.perf_counter() - start
+    start = time.perf_counter()
+    df.to_csv(csv_path, index=False)
+    csv_write = time.perf_counter() - start
 
-        start = time.perf_counter()
-        pd.read_parquet(parquet_path)
-        parquet_read = time.perf_counter() - start
+    start = time.perf_counter()
+    pd.read_parquet(parquet_path)
+    parquet_read = time.perf_counter() - start
 
-        start = time.perf_counter()
-        pd.read_csv(csv_path)
-        csv_read = time.perf_counter() - start
-    except (OSError, ImportError, ValueError) as exc:
-        raise StorageError(f"I/O 성능 측정에 실패했습니다: {name} ({exc})") from exc
+    start = time.perf_counter()
+    pd.read_csv(csv_path)
+    csv_read = time.perf_counter() - start
 
     return {
         "parquet_write": parquet_write,
@@ -331,11 +302,4 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
-    try:
-        asyncio.run(main())
-    except PipelineError as exc:
-        print(f"오류: {exc}", file=sys.stderr)
-        raise SystemExit(1) from exc
-    except KeyboardInterrupt:
-        print("\n사용자가 실행을 중단했습니다.", file=sys.stderr)
-        raise SystemExit(130) from None
+    asyncio.run(main())
