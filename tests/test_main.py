@@ -1,8 +1,21 @@
 import asyncio
 from pathlib import Path
 
+import httpx
+import pytest
 import main
-from main import OPEN_METEO_URL, IP_API_URL, RESTCOUNTRIES_URL, build_dataframes, fetch_all, save_dataframe
+from main import (
+    APIRequestError,
+    OPEN_METEO_URL,
+    IP_API_URL,
+    PayloadValidationError,
+    RESTCOUNTRIES_URL,
+    StorageError,
+    build_dataframes,
+    fetch_all,
+    fetch_json,
+    save_dataframe,
+)
 
 
 # Open-Meteo URL 상수가 올바르게 구성되어 있는지 확인한다.
@@ -194,3 +207,50 @@ def test_fetch_all_with_mocked_responses(monkeypatch):
     assert open_meteo.hourly.time == ["2026-07-15T00:00", "2026-07-15T01:00"]
     assert rest_country.alpha2Code == "KR"
     assert ip_api.status == "success"
+
+
+def test_fetch_json_wraps_http_status_error():
+    async def run():
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(503, request=request)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            with pytest.raises(APIRequestError, match="HTTP 503"):
+                await fetch_json("https://example.com/api", client)
+
+    asyncio.run(run())
+
+
+def test_fetch_json_rejects_non_object_json():
+    async def run():
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json=[1, 2, 3], request=request)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            with pytest.raises(APIRequestError, match="최상위 값"):
+                await fetch_json("https://example.com/api", client)
+
+    asyncio.run(run())
+
+
+def test_fetch_all_wraps_payload_validation_error(monkeypatch):
+    async def fake_fetch_json(url, client):
+        return {}
+
+    monkeypatch.setattr(main, "fetch_json", fake_fetch_json)
+
+    with pytest.raises(PayloadValidationError, match="Open-Meteo"):
+        asyncio.run(fetch_all())
+
+
+def test_save_dataframe_wraps_file_error(tmp_path: Path):
+    import pandas as pd
+
+    original_output_dir = main.OUTPUT_DIR
+    main.OUTPUT_DIR = tmp_path / "not-a-directory"
+    main.OUTPUT_DIR.write_text("file")
+    try:
+        with pytest.raises(StorageError, match="저장하지 못했습니다"):
+            save_dataframe(pd.DataFrame({"a": [1]}), "result", format="csv")
+    finally:
+        main.OUTPUT_DIR = original_output_dir
